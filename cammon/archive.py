@@ -1,17 +1,34 @@
 import hashlib
 import json
 import logging
+import re
 import shutil
 import threading
 import time
+from collections import deque
 from datetime import datetime, timedelta
+from pathlib import PurePosixPath
 
-from cammon.importer import COPY_PREFIX, RecordingImporter
+from cammon.importer import COPY_PREFIX, RecordingImporter, copy_key
 from cammon.media import MediaTools
-from cammon.naming import TZ, day_slices
-from cammon.storage import CHUNK, file_hash
+from cammon.naming import TZ, day_slices, is_minute_recording
+from cammon.ownership import PathOwnership
+from cammon.storage import CHUNK, LocalBackend, file_hash
 
 log = logging.getLogger(__name__)
+
+
+def recording_slices(row):
+    end = row["start"] + row["duration"] if row["duration"] is not None else row["end"]
+    return day_slices(row["start"], end)
+
+
+def check_duration(row, duration):
+    named = row["end"] - row["start"]
+    tolerance = min(10, max(5, named * 0.02))
+    if abs(duration - named) > tolerance:
+        raise ValueError(f"录像时长与文件名时间区间不符: {row['path']} "
+                         f"（文件名 {named:.3f} 秒，视频 {duration:.3f} 秒，容差 {tolerance:.3f} 秒）")
 
 
 class Archiver(MediaTools):
@@ -25,7 +42,7 @@ class Archiver(MediaTools):
                 rows = g.db.all("SELECT * FROM recordings WHERE device_id=? AND kind='original' AND state='stored' "
                                 "AND end>start ORDER BY start,id", (device["id"],))
                 for row in rows:
-                    for day, offset, length in day_slices(row["start"], row["end"]):
+                    for day, offset, length in recording_slices(row):
                         if day >= cutoff or g.db.one("SELECT * FROM coverage WHERE recording_id=? AND day=?", (row["id"], day)):
                             continue
                         # A queued/failed job owns its slices until successfully committed.
@@ -42,6 +59,81 @@ class Archiver(MediaTools):
                 g.db.execute("INSERT OR IGNORE INTO archive_jobs(id,device_id,channel,day,sources,created_at,updated_at) "
                              "VALUES (?,?,?,?,?,?,?)", (job_id, device_id, channel, day, manifest, now_value, now_value))
         return len(groups)
+
+    def repair_recycled_source(self, row):
+        g = self.gateway
+        backend = g.backend
+        importer = RecordingImporter(g)
+        ownership = PathOwnership(g)
+        key = PurePosixPath(row["remote_path"])
+        if key.parts.count(".deleted") != 1:
+            raise ValueError(f"回收目录结构不明确，请检查 {key}")
+        peer_key = PurePosixPath(*(part for part in key.parts if part != ".deleted")).as_posix()
+        old = ownership.path(str(backend._path(str(key))))
+        peer = ownership.path(str(backend._path(peer_key)))
+        importer.folder(str(peer.parent))
+        if not old.is_file() or not peer.is_file():
+            raise ValueError(f"回收录像缺少可核实的正常目录文件: {peer_key}")
+        before = (old.stat(), peer.stat())
+        if not row["size"] or before[0].st_size != row["size"] or before[1].st_size < row["size"]:
+            raise ValueError(f"回收录像与正常文件大小不匹配: {peer_key}")
+        candidate = importer.candidate(peer)
+        fields = ("channel", "start") if is_minute_recording(peer.name) else ("channel", "start", "end")
+        if any(candidate[k] != row[k] for k in fields):
+            raise ValueError(f"回收录像与正常文件的通道或时间不匹配: {peer_key}")
+        ownership.check(peer.parent, row["device_id"])
+        original_hash = hashlib.sha256()
+        with old.open("rb") as prefix, peer.open("rb") as full:
+            while block := prefix.read(CHUNK):
+                backend.check_cancelled()
+                original_hash.update(block)
+                if full.read(len(block)) != block:
+                    raise ValueError(f"回收录像与正常文件的内容不匹配: {peer_key}")
+        if row["sha256"] and original_hash.hexdigest() != row["sha256"]:
+            raise ValueError(f"回收文件与入库时的校验和不符: {key}")
+        check_duration(row, self.probe(peer)["duration"])
+        self._run_process([g.settings.ffmpeg, "-nostdin", "-v", "error", "-xerror", "-err_detect", "explode",
+                           "-threads", str(g.settings.ffmpeg_threads), "-i", str(peer), "-map", "0:v:0",
+                           "-an", "-vsync", "0", "-f", "null", "-"], timeout=24 * 3600)
+        digest = file_hash(peer, g.stopping)
+        with g.lock:
+            for path, prior in zip((old, peer), before, strict=True):
+                current = ownership.path(str(path)).stat()
+                if (current.st_dev, current.st_ino, current.st_size, current.st_ctime_ns) != (
+                        prior.st_dev, prior.st_ino, prior.st_size, prior.st_ctime_ns):
+                    raise ValueError(f"修复校验期间文件发生变化: {path}")
+            if g.backend is not backend or g.recording(row["id"]) != row:
+                raise ValueError("修复校验期间录像记录或存储发生变化")
+            if g.db.one("SELECT id FROM recordings WHERE remote_path=? AND id!=?", (peer_key, row["id"])):
+                raise ValueError(f"正常文件已有独立录像记录，请人工核对: {peer_key}")
+            linked = g.get_setting(copy_key(peer_key))
+            if linked and linked["recording_id"] != row["id"]:
+                raise ValueError(f"正常文件已关联其他录像: {peer_key}")
+            g.db.execute("BEGIN IMMEDIATE")
+            try:
+                ownership.claim(peer.parent, row["device_id"])
+                g.set_setting(f"repaired-source:{row['id']}", {"previous": str(key), "verified": peer_key})
+                if linked:
+                    g.db.execute("DELETE FROM settings WHERE key=?", (copy_key(peer_key),))
+                g.db.execute("UPDATE recordings SET remote_path=?,size=?,sha256=?,thumbnail_path=NULL,"
+                             "thumbnail_error=NULL,error=NULL WHERE id=?", (peer_key, before[1].st_size, digest, row["id"]))
+                g.db.execute("COMMIT")
+            except BaseException:
+                g.db.execute("ROLLBACK")
+                raise
+        return g.recording(row["id"])
+
+    def previous_packet_failures(self):
+        # Older versions reported the temporary input number in FFmpeg errors.
+        jobs = self.gateway.db.all("SELECT error,sources FROM archive_jobs WHERE status='failed' "
+                                   "AND error LIKE '%corrupt input packet%' ORDER BY updated_at DESC")
+        ids = []
+        for job in jobs:
+            match = re.search(r"/input-(\d+)\.mp4: corrupt input packet", job["error"])
+            sources = json.loads(job["sources"])
+            if match and int(match[1]) < len(sources):
+                ids.append(sources[int(match[1])]["id"])
+        return deque(dict.fromkeys(ids))
 
     def _ffmpeg(self, arguments: list[str]):
         command = [self.gateway.settings.ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-y"] + arguments
@@ -76,9 +168,14 @@ class Archiver(MediaTools):
             else:
                 parts = []
                 width = height = None
+                actual_sources = []
                 expected = 0
                 for i, source in enumerate(sources):
                     row = g.recording(source["id"])
+                    if row["duration"] and not any(day == job["day"] for day, _, _ in recording_slices(row)):
+                        continue
+                    if isinstance(backend, LocalBackend) and ".deleted" in PurePosixPath(row["remote_path"]).parts:
+                        row = self.repair_recycled_source(row)
                     source_path = directory / f"input-{i}.mp4"
                     with backend.reader(row["remote_path"]) as stream, source_path.open("wb") as local:
                         while data := stream.read(CHUNK):
@@ -87,19 +184,22 @@ class Archiver(MediaTools):
                                 g.reserve(len(data))
                                 local.write(data)
                     metadata = self.probe(source_path)
-                    if abs(metadata["duration"] - (row["end"] - row["start"])) > 2:
-                        raise ValueError(f"录像时长与文件名时间区间不符: {row['path']}")
+                    check_duration(row, metadata["duration"])
                     g.db.execute("UPDATE recordings SET duration=? WHERE id=?", (metadata["duration"], row["id"]))
-                    length = min(source["length"], metadata["duration"] - source["offset"])
-                    if length <= 0:
-                        raise ValueError("录像缺少此日期对应的内容")
+                    slices = day_slices(row["start"], row["start"] + metadata["duration"])
+                    interval = next((item for item in slices if item[0] == job["day"]), None)
+                    if interval is None:
+                        source_path.unlink()
+                        continue
+                    _, offset, length = interval
+                    actual_sources.append(dict(id=row["id"], offset=offset, length=length))
                     if width is None:
                         width, height = int(metadata["width"]) // 2 * 2, int(metadata["height"]) // 2 * 2
                     part = directory / f"part-{i}.mp4"
                     filters = f"setpts=(PTS-STARTPTS)/60,fps=25,scale={width}:{height}:force_original_aspect_ratio=decrease," \
                               f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
                     self._ffmpeg([
-                        "-threads", str(g.settings.ffmpeg_threads), "-ss", str(source["offset"]),
+                        "-threads", str(g.settings.ffmpeg_threads), "-ss", str(offset),
                         "-t", str(length), "-i", str(source_path), "-map", "0:v:0", "-an", "-vf", filters,
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
                         "-threads", str(g.settings.ffmpeg_threads), "-map_metadata", "-1", str(part),
@@ -108,6 +208,12 @@ class Archiver(MediaTools):
                     source_path.unlink()
                     parts.append(part)
                     expected += length / 60
+                if not parts:
+                    # The named interval crossed midnight but the actual video ended earlier.
+                    g.db.execute("DELETE FROM archive_jobs WHERE id=?", (job_id,))
+                    shutil.rmtree(directory)
+                    return True
+                sources = actual_sources
                 manifests = g.settings.data_dir / "archive-manifests"
                 manifests.mkdir(mode=0o700, exist_ok=True)
                 manifest = manifests / f"{job_id}.txt"
@@ -125,7 +231,8 @@ class Archiver(MediaTools):
                 if metadata["codec_name"] != "h264":
                     raise ValueError("归档视频编码校验失败")
                 size, digest = output.stat().st_size, file_hash(output, g.stopping)
-                g.db.execute("UPDATE archive_jobs SET output_size=?,output_sha=? WHERE id=?", (size, digest, job_id))
+                g.db.execute("UPDATE archive_jobs SET sources=?,output_size=?,output_sha=? WHERE id=?",
+                             (json.dumps(sources), size, digest, job_id))
                 thumbnail_path, thumbnail_error = g.thumbnails.prepare_import(
                     output, backend, destination=thumbnail_key)
                 g.publish(output, remote, backend)
@@ -159,8 +266,9 @@ class Archiver(MediaTools):
                 # Publication/coverage committed successfully; cleanup cannot invalidate it.
                 log.exception("Archive %s was published, but cleanup needs a retry", job_id)
                 return True
-            g.db.execute("UPDATE archive_jobs SET status='failed',error=?,retry_at=?,updated_at=? WHERE id=?",
-                         (str(exc), time.time() + 300, time.time(), job_id))
+            # Keep the failure timestamp so the worker can retry on the next local day.
+            g.db.execute("UPDATE archive_jobs SET status='failed',error=?,retry_at=0,updated_at=? WHERE id=?",
+                         (str(exc), time.time(), job_id))
             log.exception("Archive job %s failed", job_id)
             # Keep only the verified publication candidate, not huge source downloads, on failure.
             verified = g.db.one("SELECT output_sha FROM archive_jobs WHERE id=?", (job_id,))["output_sha"]
@@ -184,7 +292,7 @@ class Archiver(MediaTools):
             with g.lock:
                 if any(h.recording_id == row["id"] for h in g.handles.values()):
                     continue
-                days = day_slices(row["start"], row["end"])
+                days = recording_slices(row)
                 coverage = [g.db.one("SELECT * FROM coverage WHERE recording_id=? AND day=?", (row["id"], day))
                             for day, _, _ in days]
                 if not days or not all(coverage):
@@ -207,7 +315,8 @@ class Archiver(MediaTools):
             # Network I/O cannot hold the camera write/namespace lock during an outage.
             try:
                 try:
-                    backend.remove(row["remote_path"])
+                    if not g.get_setting(f"repaired-source:{row['id']}") and ".deleted" not in PurePosixPath(row["remote_path"]).parts:
+                        backend.remove(row["remote_path"])
                 except FileNotFoundError:
                     pass
                 with g.lock:
@@ -240,7 +349,7 @@ class Archiver(MediaTools):
                                     (copy["recording_id"],))
                 if not original:
                     continue
-                days = day_slices(original["start"], original["end"])
+                days = recording_slices(original)
                 if not days:
                     continue
                 confirmed = True
@@ -285,6 +394,7 @@ class Worker:
     def __init__(self, gateway):
         self.gateway = gateway
         self.archiver = Archiver(gateway)
+        self.repair_ids = self.archiver.previous_packet_failures()
         self.stopping = gateway.stopping
         self.thread = threading.Thread(target=self.run, name="retention-worker", daemon=True)
 
@@ -295,17 +405,32 @@ class Worker:
         g = self.gateway
         g.seal_candidates()
         if g.backend:
+            g.backend.stopping = self.stopping
             for row in g.db.all("SELECT id FROM recordings WHERE state='pending' AND retry_at<=?", (time.time(),)):
                 if self.stopping.is_set():
                     return
                 g.flush_one(row["id"])
-            now = datetime.now(TZ)
+            if self.repair_ids and isinstance(g.backend, LocalBackend):
+                row = g.recording(self.repair_ids.popleft())
+                if row["state"] == "stored" and ".deleted" in PurePosixPath(row["remote_path"]).parts:
+                    try:
+                        self.archiver.repair_recycled_source(row)
+                    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                        g.db.execute("UPDATE recordings SET error=? WHERE id=?", (str(exc), row["id"]))
+                    return
+            now = datetime.fromtimestamp(time.time(), TZ)
             last = g.get_setting("last_archive_enqueue")
             if now.hour >= 2 and last != now.date().isoformat():
                 self.archiver.enqueue()
                 g.set_setting("last_archive_enqueue", now.date().isoformat())
-            job = g.db.one("SELECT id FROM archive_jobs WHERE status IN ('queued','failed') AND retry_at<=? "
-                           "ORDER BY created_at LIMIT 1", (time.time(),))
+            # The most recent 02:00 cycle includes failures from earlier calendar days.
+            cycle = now if now.hour >= 2 else now - timedelta(days=1)
+            cutoff = cycle.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            job = g.db.one("SELECT id FROM archive_jobs WHERE (status='queued' AND retry_at<=?) "
+                           "OR (status='failed' AND updated_at<?) "
+                           "ORDER BY CASE status WHEN 'queued' THEN 0 ELSE 1 END, "
+                           "CASE status WHEN 'failed' THEN updated_at ELSE created_at END,id LIMIT 1",
+                           (now.timestamp(), cutoff))
             if job and not self.stopping.is_set():
                 self.archiver.process(job["id"])
             self.archiver.collect_originals()

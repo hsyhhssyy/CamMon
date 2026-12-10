@@ -124,7 +124,7 @@ def test_minute_history_same_name_with_different_duration_is_preserved_as_confli
 def test_preview_then_adopt_nested_recordings_without_copying(gateway, device, history):
     importer = RecordingImporter(gateway)
     preview = importer.scan(device["id"], str(history))
-    assert preview["total"] == 3 and preview["importable"] == 2 and preview["skipped"] == 1
+    assert preview["total"] == 3 and preview["importable"] == 2 and preview["ignored"] == 1 and preview["skipped"] == 0
     assert gateway.query_files({})["count"] == 0
     report = importer.scan(device["id"], str(history), commit=True)
     assert report["imported"] == 2 and report["bytes"] == len(b"historical-videonested-video")
@@ -191,7 +191,7 @@ def test_folder_browser_and_scan_exclude_managed_files_and_symlinks(gateway, dev
     with pytest.raises(ValueError, match="公共容器"):
         importer.scan(device["id"], str(root), commit=True)
     report = importer.scan(device["id"], str(history), commit=True)
-    assert report["imported"] == 2 and report["skipped"] == 2
+    assert report["imported"] == 2 and report["ignored"] == 1 and report["skipped"] == 1
     for path in (outside, root / "outside-link", root / "originals", root / "archives"):
         with pytest.raises(ValueError):
             importer.scan(device["id"], str(path), commit=True)
@@ -209,14 +209,14 @@ def test_invalid_timestamps_empty_files_and_zero_duration_are_reported(gateway, 
     (history / "00_20251008080000_20251008080000.mp4").write_bytes(b"zero duration")
     (history / "01_20251008080000_20251008080100.mp4").touch()
     report = RecordingImporter(gateway).scan(device["id"], str(history), commit=True)
-    assert report["imported"] == 2 and report["skipped"] == 5
+    assert report["imported"] == 2 and report["ignored"] == 1 and report["skipped"] == 4
     assert all(item["reason"] for item in report["items"] if item["status"] == "skipped")
 
 
 def test_same_name_with_different_contents_is_preserved_and_reported(gateway, device, history):
     (history / "2025" / FIRST).write_bytes(b"another source")
     report = RecordingImporter(gateway).scan(device["id"], str(history), commit=True)
-    assert report["imported"] == 2 and report["skipped"] == 2
+    assert report["imported"] == 2 and report["ignored"] == 1 and report["skipped"] == 1
     assert "内容不同" in next(item for item in report["items"] if item["path"] == "2025/" + FIRST)["reason"]
     assert (history / "2025" / FIRST).read_bytes() == b"another source"
     assert len({row["path"] for row in gateway.query_files({})["items"]}) == 2
@@ -250,7 +250,7 @@ def test_camera_filename_conflict_never_links_or_deletes_different_content(gatew
     gateway.seal_candidates(gateway.recording(1)["last_write"] + 1900)
     assert gateway.flush_one(1)
     report = RecordingImporter(gateway).scan(device["id"], str(history), recursive=False, commit=True)
-    assert report["imported"] == 0 and report["copies"] == 0 and report["skipped"] == 2
+    assert report["imported"] == 0 and report["copies"] == 0 and report["ignored"] == 1 and report["skipped"] == 1
     assert (history / FIRST).read_bytes() == b"historical-video"
     assert gateway.query_files({})["count"] == 1
     assert not gateway.db.all("SELECT key FROM settings WHERE key LIKE ?", (COPY_PREFIX + "%",))
@@ -327,3 +327,17 @@ def test_preview_expiry_uses_filename_and_includes_today(gateway, device, histor
     assert report["importable"] == 2 and report["expired"] == 1
     assert next(item for item in report["items"] if item.get("channel") == "00")["expired"]
     assert not next(item for item in report["items"] if item.get("channel") == "0")["expired"]
+
+
+def test_recycle_tree_is_never_imported(gateway, device, history):
+    recycled = history / "nested" / ".deleted"
+    recycled.mkdir(parents=True)
+    (recycled / FIRST).write_bytes(b"truncated")
+    importer = RecordingImporter(gateway)
+    for commit in (False, True):
+        report = importer.scan(device["id"], str(history), commit=commit)
+        assert report["total"] == 3 and report["ignored"] == 1
+        assert not any(".deleted" in item["path"] for item in report["items"])
+        with pytest.raises(ValueError, match=".deleted"):
+            importer.scan(device["id"], str(recycled), commit=commit)
+    assert importer.folders(str(recycled.parent))["folders"] == []

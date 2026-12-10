@@ -336,12 +336,7 @@ def test_imported_video_waits_for_next_daily_tick_then_generates_archive(gateway
     source.write_bytes(videos(60))
     now = datetime.fromisoformat("2025-10-09T03:00:00").replace(tzinfo=TZ)
 
-    class ScheduledDatetime(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return now
-
-    monkeypatch.setattr("cammon.archive.datetime", ScheduledDatetime)
+    monkeypatch.setattr("cammon.archive.time.time", lambda: now.timestamp())
     gateway.set_setting("last_archive_enqueue", "2025-10-09")
     report = RecordingImporter(gateway).scan(device["id"], str(folder), commit=True)
     assert report["imported"] == 1 and report["expired"] == 1
@@ -488,3 +483,55 @@ def test_duplicate_cross_midnight_copy_stays_until_all_days_are_archived(gateway
     archiver.enqueue(instant("2025-10-10T02:00:00"))
     assert archiver.process(job(gateway)["id"])
     assert not source.exists() and gateway.query_files({"kind": "archive"})["count"] == 2
+
+
+def test_actual_duration_extends_into_next_day_and_retains_tail(gateway, device, videos):
+    gateway.update_device(device["id"], {"retention_days": 1})
+    rid = ingest(gateway, device, "day/00_20251008235900_20251009000000.mp4", videos(64, "5"))
+    archiver = Archiver(gateway)
+    assert archiver.enqueue(instant("2025-10-10T02:00:00")) == 1
+    assert archiver.process(job(gateway)["id"])
+    assert gateway.recording(rid)["state"] == "stored"
+    assert archiver.enqueue(instant("2025-10-10T02:00:00")) == 1
+    tail = job(gateway, "2025-10-09")
+    assert json.loads(tail["sources"])[0]["length"] == 4
+    assert archiver.process(tail["id"]), job(gateway)["error"]
+    assert gateway.recording(rid)["state"] == "virtual"
+
+
+def test_recycled_reference_requires_matching_verified_peer_and_preserves_both(gateway, device, videos):
+    folder = gateway.backend.root / "history"
+    folder.mkdir()
+    name = "00_20251008080000_20251008080100.mp4"
+    data = videos(60)
+    normal = folder / name
+    normal.write_bytes(data)
+    RecordingImporter(gateway).scan(device["id"], str(folder), commit=True)
+    recycled = folder / ".deleted" / name
+    recycled.parent.mkdir()
+    recycled.write_bytes(b"invalid")
+    rid = gateway.query_files({})["items"][0]["id"]
+    gateway.db.execute("UPDATE recordings SET remote_path=?,size=? WHERE id=?",
+                       (str(recycled.relative_to(gateway.backend.root)), len(b"invalid"), rid))
+    archiver = Archiver(gateway)
+    with pytest.raises(ValueError, match="内容不匹配"):
+        archiver.repair_recycled_source(gateway.recording(rid))
+    recycled.write_bytes(data[:7])
+    archiver.enqueue(instant("2030-01-01T02:00:00"))
+    assert archiver.process(job(gateway)["id"]), job(gateway)["error"]
+    row = gateway.recording(rid)
+    assert row["remote_path"] == "history/" + name and row["state"] == "virtual"
+    assert normal.read_bytes() == data and recycled.read_bytes() == data[:7]
+
+
+@pytest.mark.parametrize(("span", "limit"), [(60, 5), (348, 6.96), (3600, 10)])
+def test_archive_time_tolerance(span, limit):
+    from cammon.archive import check_duration
+
+    row = dict(start=0, end=span, path="sample.mp4")
+    check_duration(row, span - limit + 0.001)
+    check_duration(row, span + limit - 0.001)
+    with pytest.raises(ValueError, match="容差"):
+        check_duration(row, span - limit - 0.001)
+    with pytest.raises(ValueError, match="容差"):
+        check_duration(row, span + limit + 0.001)

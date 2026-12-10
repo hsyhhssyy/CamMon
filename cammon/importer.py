@@ -40,6 +40,8 @@ class RecordingImporter:
                 break
             if parent.is_symlink():
                 raise ValueError("导入文件夹不能使用符号链接")
+        if ".deleted" in path.relative_to(self.root).parts:
+            raise ValueError("不能导入 .deleted 回收目录")
         if self.excluded(path):
             raise ValueError("不能导入 CamMon 的原录像、归档或运行缓存目录")
         if not path.is_dir():
@@ -48,6 +50,8 @@ class RecordingImporter:
 
     def excluded(self, path: Path) -> bool:
         relative = path.relative_to(self.root)
+        if ".deleted" in relative.parts:
+            return True
         if relative.parts and relative.parts[0] in ("originals", "archives", "thumbnails"):
             return True
         return any(path.is_relative_to(private.resolve()) for private in (
@@ -256,7 +260,7 @@ class RecordingImporter:
         cutoff = (datetime.now(TZ).date() - timedelta(days=device["retention_days"] - 1)).isoformat()
         self.backend.stopping = self.gateway.stopping
         result = dict(folder=str(folder), device_id=device_id, recursive=recursive, total=0,
-                      importable=0, imported=0, duplicates=0, copies=0, skipped=0, failed=0,
+                      importable=0, imported=0, duplicates=0, copies=0, ignored=0, skipped=0, failed=0,
                       bytes=0, expired=0, items=[])
         total_files = None
         if progress:
@@ -273,6 +277,14 @@ class RecordingImporter:
                 progress(result, source.relative_to(folder).as_posix(), total_files)
             result["total"] += 1
             item = {"path": source.relative_to(folder).as_posix(), "status": "skipped", "reason": None}
+            if source.suffix.lower() != ".mp4" and not source.is_symlink():
+                result["ignored"] += 1
+                item.update(status="ignored", reason="非 MP4 文件")
+                if item_limit is None or len(result["items"]) < item_limit:
+                    result["items"].append(item)
+                if progress:
+                    progress(result, None, total_files)
+                continue
             try:
                 row = self.candidate(source)
                 thumbnail_key = self.gateway.thumbnails.source_key(source)

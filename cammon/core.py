@@ -590,16 +590,36 @@ class Gateway:
 
     def recover(self):
         with self.lock:
-            # Temporary recordings have no recovery guarantee. Discard files from
-            # prior processes, including orphans whose metadata never reached PG.
-            for directory in (self.blobs, self.work):
+            # A planned replacement can transfer closed blobs with a verified manifest.
+            # Ordinary restarts still discard unconfirmed temporary recordings.
+            handoff = self.settings.cache / "handoff.json"
+            if handoff.is_file():
+                manifest = json.loads(handoff.read_text())
+                rows = self.db.all("SELECT id,device_id,path,size FROM recordings "
+                                   "WHERE state IN ('cached','pending','uploading')")
+                if {str(row["id"]) for row in rows} != set(manifest):
+                    raise ValueError("升级缓存清单与待落盘录像不一致")
+                if {p.name for p in self.blobs.iterdir()} != set(manifest):
+                    raise ValueError("升级缓存文件与清单不一致")
+                for row in rows:
+                    blob = self.blob(row["id"])
+                    entry = manifest[str(row["id"])]
+                    if (not blob.is_file() or blob.is_symlink() or entry["device_id"] != row["device_id"]
+                            or entry["path"] != row["path"] or blob.stat().st_size != row["size"]
+                            or file_hash(blob) != entry["sha256"]):
+                        raise ValueError(f"升级缓存校验失败: {row['path']}")
+                self.db.execute("UPDATE recordings SET state='pending' WHERE state='uploading'")
+                discard = (self.work,)
+            else:
+                discard = (self.blobs, self.work)
+                self.db.execute("UPDATE recordings SET state='deleted',error='进程重启后临时录像已丢弃' "
+                                "WHERE state IN ('cached','pending','uploading')")
+            for directory in discard:
                 for child in directory.iterdir():
                     if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child)
                     else:
                         child.unlink()
-            self.db.execute("UPDATE recordings SET state='deleted',error='进程重启后临时录像已丢弃' "
-                            "WHERE state IN ('cached','pending','uploading')")
             self.db.execute("UPDATE recordings SET state='stored' WHERE state='deleting'")
             self.db.execute("UPDATE archive_jobs SET status='queued' WHERE status='running'")
             self._restore_archived_paths()
@@ -610,6 +630,7 @@ class Gateway:
                 for row in self.db.all("SELECT * FROM recordings WHERE device_id=? AND kind='original' AND state!='deleted'",
                                        (device["id"],)):
                     self._mirror_file(device, row["path"])
+            handoff.unlink(missing_ok=True)
 
     def _restore_archived_paths(self):
         """Restore retention tombstones created before virtual recordings existed."""
@@ -675,7 +696,12 @@ class Gateway:
             "writing_handles": sum(h.writable for h in self.handles.values()),
             "protocol_error": self.protocol_error, "worker_error": self.worker_error,
             "alerts": self.db.all("SELECT id,path,error FROM recordings WHERE error IS NOT NULL AND state!='deleted'"),
-            "jobs": self.db.all("SELECT * FROM archive_jobs ORDER BY created_at DESC LIMIT 30"),
+            "jobs": self.db.all("SELECT * FROM archive_jobs WHERE status IN ('running','failed') OR id IN "
+                                "(SELECT id FROM archive_jobs WHERE status NOT IN ('running','failed') "
+                                "ORDER BY CASE WHEN status='queued' THEN 0 ELSE 1 END, "
+                                "updated_at DESC,created_at DESC LIMIT 30) ORDER BY CASE status "
+                                "WHEN 'running' THEN 0 WHEN 'failed' THEN 1 WHEN 'queued' THEN 2 ELSE 3 END, "
+                                "updated_at DESC,created_at DESC"),
             "timezone": "Asia/Shanghai",
             "metadata": self.metadata.status(),
         }

@@ -366,10 +366,10 @@ def create_app(settings: Settings | None = None, gateway: Gateway | None = None)
 
     @app.post("/api/jobs/{job_id}/retry")
     def retry_job(job_id: str, g: Gateway = auth):
-        job = g.db.one("SELECT * FROM archive_jobs WHERE id=?", (job_id,))
-        if not job or job["status"] != "failed":
+        updated = g.db.execute("UPDATE archive_jobs SET status='queued',retry_at=0,updated_at=? "
+                               "WHERE id=? AND status='failed'", (time.time(), job_id))
+        if not updated.rowcount:
             raise HTTPException(409, "只能重试失败的归档任务")
-        g.db.execute("UPDATE archive_jobs SET status='queued',retry_at=0 WHERE id=?", (job_id,))
         return {"ok": True}
 
     @app.get("/{path:path}", include_in_schema=False)

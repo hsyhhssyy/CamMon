@@ -403,3 +403,24 @@ def test_restart_discards_memory_metadata_and_temporary_recordings(tmp_path):
         assert not (settings.data_dir / "secret.key").exists()
     finally:
         second.shutdown()
+
+
+def test_planned_replacement_checks_cache_before_resuming(gateway, device):
+    import hashlib
+    import json
+
+    token = create(gateway, device, data=b"transfer")
+    rid = gateway.handle(token).recording_id
+    gateway.close(token)
+    row = gateway.recording(rid)
+    manifest = gateway.settings.cache / "handoff.json"
+    entry = {"device_id": device["id"], "path": row["path"], "sha256": "invalid"}
+    manifest.write_text(json.dumps({str(rid): entry}))
+    with pytest.raises(ValueError, match="升级缓存校验失败"):
+        gateway.recover()
+    assert gateway.blob(rid).read_bytes() == b"transfer" and manifest.exists()
+    entry["sha256"] = hashlib.sha256(b"transfer").hexdigest()
+    manifest.write_text(json.dumps({str(rid): entry}))
+    gateway.recover()
+    assert gateway.recording(rid)["state"] == "cached" and gateway.blob(rid).read_bytes() == b"transfer"
+    assert not manifest.exists()

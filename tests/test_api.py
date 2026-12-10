@@ -1,14 +1,17 @@
 import os
 import threading
 import time
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from cammon.api import create_app
+from cammon.archive import Archiver, Worker
 from cammon.importer import RecordingImporter
 from cammon.metadata import MetadataSynchronizer
+from cammon.naming import TZ
 from cammon.storage import LocalBackend
 from tests.test_gateway import FIRST, create
 
@@ -174,6 +177,80 @@ def test_device_create_and_edit(admin):
     assert "password" not in admin.get("/api/devices").json()[0]
     assert admin.patch(f"/api/devices/{device['id']}", json={"retention_days": 0}).status_code == 422
     assert admin.patch(f"/api/devices/{device['id']}", json={"enabled": False}).json()["enabled"] == 0
+
+
+def test_archive_failure_allows_manual_and_next_day_retry(admin, gateway, device, videos, monkeypatch):
+    gateway.update_device(device["id"], {"retention_days": 1})
+    for path, data in ((FIRST, b"corrupt video"),
+                       ("day/00_20251009080000_20251009080100.mp4", videos(60))):
+        token = create(gateway, device, path, data)
+        recording_id = gateway.handle(token).recording_id
+        gateway.close(token)
+        gateway.seal_candidates(gateway.recording(recording_id)["last_write"] + 1900)
+        assert gateway.flush_one(recording_id)
+    assert Archiver(gateway).enqueue() == 2
+    noon = datetime.now(TZ).replace(hour=12, minute=0, second=0, microsecond=0)
+    clock = [noon.timestamp()]
+    monkeypatch.setattr("cammon.archive.time.time", lambda: clock[0])
+    first, second = gateway.db.all("SELECT * FROM archive_jobs ORDER BY created_at")
+    worker = Worker(gateway)
+    worker.tick()
+    failed = gateway.db.one("SELECT * FROM archive_jobs WHERE id=?", (first["id"],))
+    assert failed["status"] == "failed" and failed["attempts"] == 1 and failed["error"]
+    assert failed["retry_at"] == 0
+
+    # Legacy retry deadlines must not trigger another attempt on the failure date.
+    gateway.db.execute("UPDATE archive_jobs SET retry_at=1 WHERE id=?", (first["id"],))
+    clock[0] += 3600
+    assert worker.archiver.enqueue() == 0  # Daily scans cannot recreate the failed source slices.
+    worker.tick()
+    assert gateway.db.one("SELECT status FROM archive_jobs WHERE id=?", (second["id"],))["status"] == "done"
+    worker.tick()
+    assert gateway.db.one("SELECT attempts FROM archive_jobs WHERE id=?", (first["id"],))["attempts"] == 1
+    original = gateway.recording(1)
+    assert original["state"] == "stored" and gateway.backend.exists(original["remote_path"])
+    assert not gateway.db.one("SELECT 1 FROM coverage WHERE recording_id=1")
+
+    assert admin.post(f"/api/jobs/{first['id']}/retry").status_code == 200
+    queued = gateway.db.one("SELECT * FROM archive_jobs WHERE id=?", (first["id"],))
+    assert queued["status"] == "queued" and queued["retry_at"] == 0
+    assert queued["attempts"] == 1 and queued["updated_at"] > failed["updated_at"]
+    assert admin.post(f"/api/jobs/{first['id']}/retry").status_code == 409
+    worker.tick()
+    failed_again = gateway.db.one("SELECT * FROM archive_jobs WHERE id=?", (first["id"],))
+    assert failed_again["status"] == "failed" and failed_again["attempts"] == 2
+    next_cycle = (noon + timedelta(days=1)).replace(hour=2)
+    clock[0] = next_cycle.timestamp() - 1
+    worker.tick()
+    assert gateway.db.one("SELECT attempts FROM archive_jobs WHERE id=?", (first["id"],))["attempts"] == 2
+    clock[0] += 1
+    worker.tick()
+    worker.tick()
+    assert gateway.db.one("SELECT attempts FROM archive_jobs WHERE id=?", (first["id"],))["attempts"] == 3
+
+
+def test_archive_status_shows_old_running_and_failed_jobs_before_newer_queue(admin, gateway, device):
+    for index in range(40):
+        gateway.db.execute("INSERT INTO archive_jobs(id,device_id,channel,day,sources,created_at,updated_at) "
+                           "VALUES (?,?,'00','2025-10-08','[]',?,?)",
+                           (f"new-{index}", device["id"], index + 100, index + 100))
+    for job_id, status in (("old-running", "running"), ("old-failed", "failed"), ("new-done", "done")):
+        gateway.db.execute("INSERT INTO archive_jobs(id,device_id,channel,day,sources,status,error,created_at,updated_at) "
+                           "VALUES (?,?,'00','2025-10-08','[]',?,?,?,?)",
+                           (job_id, device["id"], status, "source error" if status == "failed" else None,
+                            1000 if status == "done" else 0, 1000 if status == "done" else 0))
+    jobs = admin.get("/api/status").json()["jobs"]
+    assert len(jobs) == 32
+    assert [row["id"] for row in jobs[:2]] == ["old-running", "old-failed"]
+    assert jobs[1]["error"] == "source error"
+    assert all(row["status"] == "queued" for row in jobs[2:])
+    for job_id in ("old-running", "new-0", "new-done", "missing"):
+        assert admin.post(f"/api/jobs/{job_id}/retry").status_code == 409
+    gateway.db.execute("UPDATE archive_jobs SET status='failed',error='source error' WHERE status='queued'")
+    jobs = admin.get("/api/status").json()["jobs"]
+    assert len(jobs) == 43
+    assert sum(row["status"] == "failed" for row in jobs) == 41
+    assert "old-failed" in {row["id"] for row in jobs}
 
 
 def test_import_browse_preview_commit_and_download(admin, gateway, device):

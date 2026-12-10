@@ -20,7 +20,7 @@ class MediaTools:
             videos = [stream for stream in info["streams"] if stream["codec_type"] == "video"]
             if not videos:
                 raise ValueError("文件没有可解码的视频轨道")
-            duration = float(info["format"]["duration"])
+            duration = float(videos[0].get("duration") or info["format"]["duration"])
             if not math.isfinite(duration) or duration <= 0:
                 raise ValueError("录像时长必须是有限的正数")
             return {**videos[0], "duration": duration}

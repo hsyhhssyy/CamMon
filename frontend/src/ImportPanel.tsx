@@ -4,7 +4,7 @@ import { api, bytes, datetime, duration, type Device, type ImportItem, type Impo
 import FolderBrowser from './FolderBrowser'
 import Thumbnail from './Thumbnail'
 
-const labels = { ready: '可导入', imported: '已导入', duplicate: '已存在', skipped: '已跳过', failed: '导入失败' }
+const labels = { ready: '可导入', ignored: '已忽略', imported: '已导入', duplicate: '已存在', skipped: '已跳过', failed: '导入失败' }
 
 export default function ImportPanel({ devices, onImported, failure }: {
   devices: Device[]; onImported: (report: ImportReport) => Promise<void>; failure: (error: unknown) => void
@@ -166,7 +166,7 @@ function PreviewDetails({ report, failure }: { report: ImportReport; failure: (e
     catch (error) { failure(error) } finally { setLoading(false) }
   }
   return <>
-    <p className="import-summary">已存在 {report.duplicates} 个 · 跳过 {report.skipped} 个 · 失败 {report.failed} 个。首帧按当前页逐张生成，导入后继续使用。</p>
+    <p className="import-summary">已存在 {report.duplicates} 个 · 忽略 {report.ignored ?? 0} 个 · 跳过 {report.skipped} 个 · 失败 {report.failed} 个。首帧按当前页逐张生成，导入后继续使用。</p>
     <ImportItems items={page.items} images={images} preview/>
     {!!page.total && <PageControls offset={page.offset ?? 0} count={page.total} limit={page.limit ?? 25} loading={loading} change={offset => void changePage(offset)}/>}
   </>
@@ -175,7 +175,7 @@ function PreviewDetails({ report, failure }: { report: ImportReport; failure: (e
 function ReportDetails({ report, completed = false }: { report: ImportReport; completed?: boolean }) {
   const [offset, setOffset] = useState(0)
   return <>
-    <p className="import-summary">已存在 {report.duplicates} 个 · 跳过 {report.skipped} 个 · 失败 {report.failed} 个。{completed && '已导入的录像可在录像文件页面查看和下载。'}{report.total > report.items.length && `列表仅显示前 ${report.items.length} 个文件。`}</p>
+    <p className="import-summary">已存在 {report.duplicates} 个 · 忽略 {report.ignored ?? 0} 个 · 跳过 {report.skipped} 个 · 失败 {report.failed} 个。{completed && '已导入的录像可在录像文件页面查看和下载。'}{report.total > report.items.length && `列表仅显示前 ${report.items.length} 个文件。`}</p>
     <ImportItems items={report.items.slice(offset, offset + 25)}/>
     {report.items.length > 25 && <PageControls offset={offset} count={report.items.length} limit={25} change={setOffset}/>}
     {completed && !report.total && <div className="simple-empty">该文件夹下没有文件</div>}
